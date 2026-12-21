@@ -30,6 +30,57 @@ The check reports as `Commit authors / Check commit authors`, which is the name 
 
 `pull_request` checks every commit of a pull request, including the owner identity rule. `push` is limited to the default branch, where it checks what lands there, including pushes made through a ruleset bypass. Running `push` on every branch would report the same check twice on each pull request from a branch of the repository.
 
+## npm publish
+
+Publishes a single npm package when a GitHub release is published:
+
+- The version comes from the release tag (`1.2.3` or `v1.2.3`) and is written to `package.json` before publishing.
+- A release marked as pre-release is published under the `next` dist-tag; any other release goes to `latest`.
+- Authentication uses [npm Trusted Publishing](https://docs.npmjs.com/trusted-publishers) (OIDC), so no npm token is stored in GitHub.
+- After publishing, `douglasjunior-bot` commits `chore(release): <version> [skip ci]` to the default branch, so the repository matches npm.
+
+```yaml
+name: Publish
+
+on:
+  release:
+    types: [published]
+
+permissions:
+  contents: read
+  id-token: write
+
+concurrency:
+  group: publish
+  cancel-in-progress: false
+
+jobs:
+  publish:
+    name: Publish
+    uses: douglasjunior/workflows/.github/workflows/npm-publish.yml@v1
+    with:
+      publish-fields: main=dist types=dist
+    secrets:
+      app-client-id: ${{ secrets.RELEASE_APP_CLIENT_ID }}
+      app-private-key: ${{ secrets.RELEASE_APP_PRIVATE_KEY }}
+```
+
+| Input | Default | Description |
+| --- | --- | --- |
+| `package-manager` | `yarn` | `yarn` (1.x, `yarn install --frozen-lockfile`) or `npm` (`npm ci`). |
+| `node-version` | `24` | Node.js version. |
+| `build-script` | `build` | `package.json` script run before publishing. Empty skips the build. |
+| `publish-fields` | empty | Space-separated `npm pkg set` arguments applied after the build, such as `main=dist types=dist`. They change only the published `package.json`; the version commit carries just the new version. |
+
+| Secret | Description |
+| --- | --- |
+| `app-client-id` | Client ID of `douglasjunior-bot`. |
+| `app-private-key` | Private key of `douglasjunior-bot`. |
+
+Save the caller as `.github/workflows/publish.yml` and register that file name as the package's Trusted Publisher on npmjs.com (package → Settings → Trusted Publisher → GitHub Actions). npm validates the name of the calling workflow, not `npm-publish.yml`. The caller must grant `id-token: write`, as in the example above.
+
+The workflow publishes one package from the repository root. A monorepo that publishes several packages, such as `freemotion`, keeps its own workflow.
+
 ## Branch ruleset
 
 Every repository protects its default branch and `feature/*` with one ruleset, kept in [`rulesets/protected-branches.json`](rulesets/protected-branches.json).
@@ -57,7 +108,7 @@ The required check names are the check run names shown on a pull request. A job 
    gh api -X POST repos/douglasjunior/<repo>/rulesets --input protected-branches.json
    ```
 
-4. If a workflow pushes to a protected branch, set the `RELEASE_APP_ID` and `RELEASE_APP_PRIVATE_KEY` secrets.
+4. If a workflow pushes to a protected branch, such as [npm publish](#npm-publish), set the `RELEASE_APP_CLIENT_ID` and `RELEASE_APP_PRIVATE_KEY` secrets.
 
 ## Versioning
 

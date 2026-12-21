@@ -1,0 +1,186 @@
+# Reusable workflow: publishes a single npm package when a GitHub release is published.
+#
+# The version comes from the release tag (`1.2.3` or `v1.2.3`), is written to package.json
+# before `npm publish`, and then committed back to the default branch so the repository
+# matches what is on npm. A release marked as "pre-release" is published under the `next`
+# dist-tag instead of `latest`.
+#
+# `publish-fields` are `npm pkg set` arguments applied after the build, such as
+# `main=dist types=dist`. They only exist in the workflow workspace: the commit pushed back
+# to the default branch carries just the new version.
+#
+# Authentication uses npm Trusted Publishing (OIDC). npm validates the name of the calling
+# workflow, so register the caller's file name (`publish.yml`) on npmjs.com, not this one.
+# The caller must grant `id-token: write`.
+#
+# The version commit is pushed by the `douglasjunior-bot` GitHub App, which is on the bypass
+# list of the ruleset that protects the default branch.
+#
+# Call it from a workflow triggered by `release: published`:
+#
+#   jobs:
+#     publish:
+#       name: Publish
+#       uses: douglasjunior/workflows/.github/workflows/npm-publish.yml@v1
+#       with:
+#         publish-fields: main=dist types=dist
+#       secrets:
+#         app-client-id: ${{ secrets.RELEASE_APP_CLIENT_ID }}
+#         app-private-key: ${{ secrets.RELEASE_APP_PRIVATE_KEY }}
+
+name: npm publish
+
+on:
+  workflow_call:
+    inputs:
+      package-manager:
+        description: Package manager used to install and build, `yarn` (1.x) or `npm`.
+        type: string
+        default: yarn
+      node-version:
+        description: Node.js version.
+        type: string
+        default: '24'
+      build-script:
+        description: package.json script that builds the package. Empty to skip the build.
+        type: string
+        default: build
+      publish-fields:
+        description: Space-separated `npm pkg set` arguments applied before publishing, such as `main=dist types=dist`.
+        type: string
+        default: ''
+    secrets:
+      app-client-id:
+        description: Client ID of the GitHub App that pushes the version commit.
+        required: true
+      app-private-key:
+        description: Private key of that GitHub App.
+        required: true
+
+permissions:
+  contents: read
+  id-token: write
+
+jobs:
+  publish:
+    name: Publish ${{ github.event.release.tag_name }} to npm
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      id-token: write # npm Trusted Publishing and provenance
+    steps:
+      - name: Check the event and the inputs
+        env:
+          EVENT: ${{ github.event_name }}
+          PACKAGE_MANAGER: ${{ inputs.package-manager }}
+        run: |
+          if [ "$EVENT" != "release" ]; then
+            echo "::error::This workflow publishes from a GitHub release; it was triggered by '$EVENT'."
+            exit 1
+          fi
+          case "$PACKAGE_MANAGER" in
+            yarn | npm) ;;
+            *)
+              echo "::error::package-manager must be 'yarn' or 'npm', got '$PACKAGE_MANAGER'."
+              exit 1
+              ;;
+          esac
+
+      - uses: actions/create-github-app-token@v3
+        id: app-token
+        with:
+          client-id: ${{ secrets.app-client-id }}
+          private-key: ${{ secrets.app-private-key }}
+
+      - uses: actions/checkout@v7
+        with:
+          token: ${{ steps.app-token.outputs.token }}
+
+      - uses: actions/setup-node@v7
+        with:
+          node-version: ${{ inputs.node-version }}
+          cache: ${{ inputs.package-manager }}
+
+      - name: Use an npm version that supports Trusted Publishing
+        # Trusted Publishing (OIDC) requires npm >= 11.5.1.
+        run: npm install -g npm@^11.5.1
+
+      - name: Read the version from the release tag
+        id: version
+        env:
+          TAG: ${{ github.event.release.tag_name }}
+        run: |
+          version="${TAG#v}"
+          if ! node -e 'process.exit(/^\d+\.\d+\.\d+(-[0-9A-Za-z.-]+)?(\+[0-9A-Za-z.-]+)?$/.test(process.argv[1]) ? 0 : 1)' "$version"; then
+            echo "::error::Release tag '$TAG' is not a semver version (expected e.g. 1.2.3 or v1.2.3)."
+            exit 1
+          fi
+          echo "version=$version" >> "$GITHUB_OUTPUT"
+
+      - name: Install dependencies
+        env:
+          PACKAGE_MANAGER: ${{ inputs.package-manager }}
+        run: |
+          if [ "$PACKAGE_MANAGER" = "yarn" ]; then
+            yarn install --frozen-lockfile
+          else
+            npm ci
+          fi
+
+      - name: Set the version in the package
+        env:
+          VERSION: ${{ steps.version.outputs.version }}
+        run: npm pkg set "version=$VERSION"
+
+      - name: Build
+        if: inputs.build-script != ''
+        env:
+          PACKAGE_MANAGER: ${{ inputs.package-manager }}
+          BUILD_SCRIPT: ${{ inputs.build-script }}
+        run: |
+          if [ "$PACKAGE_MANAGER" = "yarn" ]; then
+            yarn run "$BUILD_SCRIPT"
+          else
+            npm run "$BUILD_SCRIPT"
+          fi
+
+      - name: Set the publish fields
+        if: inputs.publish-fields != ''
+        env:
+          PUBLISH_FIELDS: ${{ inputs.publish-fields }}
+        run: |
+          read -ra fields <<< "$PUBLISH_FIELDS"
+          npm pkg set "${fields[@]}"
+
+      - name: Publish to npm
+        env:
+          DIST_TAG: ${{ github.event.release.prerelease && 'next' || 'latest' }}
+        run: npm publish --access public --tag "$DIST_TAG"
+
+      - name: Read the App's bot user id
+        id: bot
+        env:
+          GH_TOKEN: ${{ steps.app-token.outputs.token }}
+          SLUG: ${{ steps.app-token.outputs.app-slug }}
+        run: echo "id=$(gh api "/users/${SLUG}%5Bbot%5D" --jq .id)" >> "$GITHUB_OUTPUT"
+
+      - name: Commit the version to ${{ github.event.repository.default_branch }}
+        env:
+          VERSION: ${{ steps.version.outputs.version }}
+          BRANCH: ${{ github.event.repository.default_branch }}
+          SLUG: ${{ steps.app-token.outputs.app-slug }}
+          BOT_ID: ${{ steps.bot.outputs.id }}
+        run: |
+          git config user.name "${SLUG}[bot]"
+          git config user.email "${BOT_ID}+${SLUG}[bot]@users.noreply.github.com"
+          git checkout -- package.json
+          git fetch origin "$BRANCH"
+          git checkout -B "$BRANCH" "origin/$BRANCH"
+          npm pkg set "version=$VERSION"
+          git add package.json
+          if git diff --cached --quiet; then
+            echo "package.json on $BRANCH is already at $VERSION."
+          else
+            git commit -m "chore(release): $VERSION [skip ci]"
+            git push origin "$BRANCH"
+          fi
